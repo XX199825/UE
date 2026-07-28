@@ -160,9 +160,16 @@ public:
                 + SHorizontalBox::Slot().AutoWidth().Padding(8.0f, 0.0f)
                 [
                     SNew(SButton)
-                    .Text(LOCTEXT("ConvertSelected", "Convert Selected To Spawnable"))
-                    .OnClicked(this, &SSequenceSpawnableConverter::OnConvertClicked)
-                    .IsEnabled(this, &SSequenceSpawnableConverter::HasConvertibleSelection)
+                    .Text(LOCTEXT("ConvertSelectedToSpawnable", "Convert Selected To Spawnable"))
+                    .OnClicked(this, &SSequenceSpawnableConverter::OnConvertToSpawnableClicked)
+                    .IsEnabled(this, &SSequenceSpawnableConverter::HasSelectedPossessables)
+                ]
+                + SHorizontalBox::Slot().AutoWidth().Padding(8.0f, 0.0f)
+                [
+                    SNew(SButton)
+                    .Text(LOCTEXT("ConvertSelectedToPossessable", "Convert Selected To Possessable"))
+                    .OnClicked(this, &SSequenceSpawnableConverter::OnConvertToPossessableClicked)
+                    .IsEnabled(this, &SSequenceSpawnableConverter::HasSelectedSpawnables)
                 ]
             ]
         ];
@@ -357,7 +364,6 @@ private:
             + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(4.0f)
             [
                 SNew(SCheckBox)
-                .IsEnabled(Entry->Status == EBindingStatus::Possessable)
                 .IsChecked_Lambda([Entry]() { return Entry->bSelected ? ECheckBoxState::Checked : ECheckBoxState::Unchecked; })
                 .OnCheckStateChanged_Lambda([Entry](ECheckBoxState NewState) { Entry->bSelected = NewState == ECheckBoxState::Checked; })
             ]
@@ -420,11 +426,19 @@ private:
             : FSlateColor(FLinearColor(0.25f, 0.9f, 0.35f));
     }
 
-    bool HasConvertibleSelection() const
+    bool HasSelectedPossessables() const
     {
         return AllEntries.ContainsByPredicate([](const TSharedPtr<FBindingEntry>& Entry)
         {
             return Entry->bSelected && Entry->Status == EBindingStatus::Possessable;
+        });
+    }
+
+    bool HasSelectedSpawnables() const
+    {
+        return AllEntries.ContainsByPredicate([](const TSharedPtr<FBindingEntry>& Entry)
+        {
+            return Entry->bSelected && Entry->Status == EBindingStatus::Spawnable;
         });
     }
 
@@ -466,10 +480,7 @@ private:
     {
         for (const TSharedPtr<FTreeNode>& Child : GroupNode->Children)
         {
-            if (Child->Entry->Status == EBindingStatus::Possessable)
-            {
-                Child->Entry->bSelected = bInSelected;
-            }
+            Child->Entry->bSelected = bInSelected;
         }
         RefreshTreeOnly();
     }
@@ -491,12 +502,30 @@ private:
         }
     }
 
-    FReply OnConvertClicked()
+    FReply OnConvertToSpawnableClicked()
+    {
+        return ConvertSelectedBindings(
+            EBindingStatus::Possessable,
+            LOCTEXT("ConfirmConvertToSpawnable", "Convert {0} selected possessable actor binding(s) to spawnables?\n\nThis modifies the Level Sequence asset(s)."),
+            LOCTEXT("ConvertToSpawnableTransaction", "Convert Sequence Bindings To Spawnables"),
+            LOCTEXT("ConvertToSpawnableComplete", "Converted {0} actor binding(s) to spawnables."));
+    }
+
+    FReply OnConvertToPossessableClicked()
+    {
+        return ConvertSelectedBindings(
+            EBindingStatus::Spawnable,
+            LOCTEXT("ConfirmConvertToPossessable", "Convert {0} selected spawnable actor binding(s) to possessables?\n\nThis modifies the Level Sequence asset(s) and creates/binds level actors as needed."),
+            LOCTEXT("ConvertToPossessableTransaction", "Convert Sequence Bindings To Possessables"),
+            LOCTEXT("ConvertToPossessableComplete", "Converted {0} actor binding(s) to possessables."));
+    }
+
+    FReply ConvertSelectedBindings(const EBindingStatus SourceStatus, const FText ConfirmFormat, const FText TransactionText, const FText CompleteFormat)
     {
         TArray<TSharedPtr<FBindingEntry>> EntriesToConvert;
         for (const TSharedPtr<FBindingEntry>& Entry : AllEntries)
         {
-            if (Entry->bSelected && Entry->Status == EBindingStatus::Possessable && MatchesSearch(Entry))
+            if (Entry->bSelected && Entry->Status == SourceStatus && MatchesSearch(Entry))
             {
                 EntriesToConvert.Add(Entry);
             }
@@ -509,9 +538,7 @@ private:
 
         const EAppReturnType::Type Confirmation = FMessageDialog::Open(
             EAppMsgType::YesNo,
-            FText::Format(
-                LOCTEXT("ConfirmConvert", "Convert {0} selected possessable actor binding(s) to spawnables?\n\nThis modifies the Level Sequence asset(s)."),
-                EntriesToConvert.Num()));
+            FText::Format(ConfirmFormat, EntriesToConvert.Num()));
 
         if (Confirmation != EAppReturnType::Yes)
         {
@@ -519,13 +546,20 @@ private:
         }
 
         int32 ConvertedCount = 0;
-        const FScopedTransaction Transaction(LOCTEXT("ConvertBindingsToSpawnables", "Convert Sequence Bindings To Spawnables"));
+        const FScopedTransaction Transaction(TransactionText);
         for (const TSharedPtr<FBindingEntry>& Entry : EntriesToConvert)
         {
             if (Entry->Sequence.IsValid())
             {
                 Entry->Sequence->Modify();
-                ULevelSequenceEditorBlueprintLibrary::ConvertToSpawnable(Entry->Binding);
+                if (SourceStatus == EBindingStatus::Possessable)
+                {
+                    ULevelSequenceEditorBlueprintLibrary::ConvertToSpawnable(Entry->Binding);
+                }
+                else
+                {
+                    ULevelSequenceEditorBlueprintLibrary::ConvertToPossessable(Entry->Binding);
+                }
                 ++ConvertedCount;
             }
         }
@@ -534,7 +568,7 @@ private:
 
         FMessageDialog::Open(
             EAppMsgType::Ok,
-            FText::Format(LOCTEXT("ConvertComplete", "Converted {0} actor binding(s) to spawnables."), ConvertedCount));
+            FText::Format(CompleteFormat, ConvertedCount));
 
         return FReply::Handled();
     }
