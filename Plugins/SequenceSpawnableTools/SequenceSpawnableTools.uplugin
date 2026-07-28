@@ -1,0 +1,16 @@
+{
+  "FileVersion": 3,
+  "Version": 1,
+  "VersionName": "1.0.0",
+  "FriendlyName": "Sequence Spawnable Tools",
+  "Description": "Adds an editor panel that lists possessable actors in the currently opened Level Sequence by type and converts selected bindings to spawnables in one click.",
+  "Category": "Sequencer",
+  "CreatedBy": "OpenAI",
+  "Modules": [
+    {
+      "Name": "SequenceSpawnableTools",
+      "Type": "Editor",
+      "LoadingPhase": "Default"
+    }
+  ]
+}
