@@ -1,34 +1,73 @@
 #include "SequenceSpawnableToolsModule.h"
 
 #include "Framework/Application/SlateApplication.h"
+#include "Framework/Commands/UIAction.h"
+#include "GameFramework/Actor.h"
 #include "LevelSequence.h"
 #include "LevelSequenceEditorBlueprintLibrary.h"
+#include "Misc/MessageDialog.h"
 #include "MovieScene.h"
 #include "MovieSceneBindingProxy.h"
-#include "ToolMenus.h"
-#include "Widgets/Input/SButton.h"
-#include "GameFramework/Actor.h"
 #include "MovieScenePossessable.h"
-#include "Widgets/SCompoundWidget.h"
-#include "Widgets/Views/STableRow.h"
+#include "MovieSceneSequence.h"
+#include "MovieSceneSpawnable.h"
+#include "Sections/MovieSceneSubSection.h"
+#include "ScopedTransaction.h"
+#include "ToolMenus.h"
+#include "Tracks/MovieSceneSubTrack.h"
+#include "Widgets/Input/SButton.h"
 #include "Widgets/Input/SCheckBox.h"
+#include "Widgets/Input/SSearchBox.h"
 #include "Widgets/Layout/SBorder.h"
-#include "Widgets/Layout/SScrollBox.h"
 #include "Widgets/SBoxPanel.h"
-#include "Widgets/Text/STextBlock.h"
-#include "Widgets/Views/SListView.h"
+#include "Widgets/SCompoundWidget.h"
 #include "Widgets/SWindow.h"
+#include "Widgets/Text/STextBlock.h"
+#include "Widgets/Views/STableRow.h"
+#include "Widgets/Views/STreeView.h"
 
 #define LOCTEXT_NAMESPACE "FSequenceSpawnableToolsModule"
 
 namespace SequenceSpawnableTools
 {
-struct FBindingRow
+enum class EBindingStatus : uint8
+{
+    Possessable,
+    Spawnable
+};
+
+struct FBindingEntry
 {
     FMovieSceneBindingProxy Binding;
-    FString DisplayName;
+    TWeakObjectPtr<ULevelSequence> Sequence;
+    FString BindingName;
     FString ActorClassName;
+    FString SequencePath;
+    EBindingStatus Status = EBindingStatus::Possessable;
     bool bSelected = true;
+};
+
+struct FTreeNode
+{
+    bool bIsGroup = false;
+    FString GroupName;
+    TSharedPtr<FBindingEntry> Entry;
+    TArray<TSharedPtr<FTreeNode>> Children;
+
+    static TSharedRef<FTreeNode> MakeGroup(const FString& InGroupName)
+    {
+        TSharedRef<FTreeNode> Node = MakeShared<FTreeNode>();
+        Node->bIsGroup = true;
+        Node->GroupName = InGroupName;
+        return Node;
+    }
+
+    static TSharedRef<FTreeNode> MakeEntry(const TSharedPtr<FBindingEntry>& InEntry)
+    {
+        TSharedRef<FTreeNode> Node = MakeShared<FTreeNode>();
+        Node->Entry = InEntry;
+        return Node;
+    }
 };
 
 class SSequenceSpawnableConverter : public SCompoundWidget
@@ -52,14 +91,47 @@ public:
                 .Text(this, &SSequenceSpawnableConverter::GetHeaderText)
             ]
             + SVerticalBox::Slot()
+            .AutoHeight()
+            .Padding(8.0f, 0.0f, 8.0f, 6.0f)
+            [
+                SNew(SSearchBox)
+                .HintText(LOCTEXT("SearchHint", "Search actor name or Actor Class..."))
+                .OnTextChanged(this, &SSequenceSpawnableConverter::OnSearchTextChanged)
+            ]
+            + SVerticalBox::Slot()
+            .AutoHeight()
+            .Padding(8.0f, 0.0f, 8.0f, 6.0f)
+            [
+                SNew(SHorizontalBox)
+                + SHorizontalBox::Slot().AutoWidth().Padding(0.0f, 0.0f, 16.0f, 0.0f)
+                [
+                    SNew(SCheckBox)
+                    .IsChecked(this, &SSequenceSpawnableConverter::GetOnlySequencerSelectedState)
+                    .OnCheckStateChanged(this, &SSequenceSpawnableConverter::OnOnlySequencerSelectedChanged)
+                    [
+                        SNew(STextBlock).Text(LOCTEXT("OnlySelected", "Only current Sequencer selection"))
+                    ]
+                ]
+                + SHorizontalBox::Slot().AutoWidth()
+                [
+                    SNew(SCheckBox)
+                    .IsChecked(this, &SSequenceSpawnableConverter::GetIncludeSubSequencesState)
+                    .OnCheckStateChanged(this, &SSequenceSpawnableConverter::OnIncludeSubSequencesChanged)
+                    [
+                        SNew(STextBlock).Text(LOCTEXT("RecursiveSubSequences", "Include subsequences recursively"))
+                    ]
+                ]
+            ]
+            + SVerticalBox::Slot()
             .FillHeight(1.0f)
             .Padding(8.0f, 0.0f)
             [
                 SNew(SBorder)
                 [
-                    SAssignNew(ListView, SListView<TSharedPtr<FBindingRow>>)
-                    .ListItemsSource(&Rows)
-                    .OnGenerateRow(this, &SSequenceSpawnableConverter::GenerateRow)
+                    SAssignNew(TreeView, STreeView<TSharedPtr<FTreeNode>>)
+                    .TreeItemsSource(&RootNodes)
+                    .OnGenerateRow(this, &SSequenceSpawnableConverter::GenerateTreeRow)
+                    .OnGetChildren(this, &SSequenceSpawnableConverter::GetChildren)
                 ]
             ]
             + SVerticalBox::Slot()
@@ -67,21 +139,30 @@ public:
             .Padding(8.0f)
             [
                 SNew(SHorizontalBox)
-                + SHorizontalBox::Slot()
-                .AutoWidth()
+                + SHorizontalBox::Slot().AutoWidth()
                 [
                     SNew(SButton)
                     .Text(LOCTEXT("Refresh", "Refresh"))
                     .OnClicked(this, &SSequenceSpawnableConverter::OnRefreshClicked)
                 ]
-                + SHorizontalBox::Slot()
-                .AutoWidth()
-                .Padding(8.0f, 0.0f)
+                + SHorizontalBox::Slot().AutoWidth().Padding(8.0f, 0.0f)
+                [
+                    SNew(SButton)
+                    .Text(LOCTEXT("SelectAllVisible", "Select All Visible"))
+                    .OnClicked_Lambda([this]() { SetVisibleRowsSelected(true); return FReply::Handled(); })
+                ]
+                + SHorizontalBox::Slot().AutoWidth().Padding(8.0f, 0.0f)
+                [
+                    SNew(SButton)
+                    .Text(LOCTEXT("SelectNoneVisible", "Select None Visible"))
+                    .OnClicked_Lambda([this]() { SetVisibleRowsSelected(false); return FReply::Handled(); })
+                ]
+                + SHorizontalBox::Slot().AutoWidth().Padding(8.0f, 0.0f)
                 [
                     SNew(SButton)
                     .Text(LOCTEXT("ConvertSelected", "Convert Selected To Spawnable"))
                     .OnClicked(this, &SSequenceSpawnableConverter::OnConvertClicked)
-                    .IsEnabled(this, &SSequenceSpawnableConverter::HasSelectedRows)
+                    .IsEnabled(this, &SSequenceSpawnableConverter::HasConvertibleSelection)
                 ]
             ]
         ];
@@ -90,8 +171,28 @@ public:
 private:
     void RefreshRows()
     {
-        Rows.Reset();
+        AllEntries.Reset();
+        RootNodes.Reset();
+
         ULevelSequence* Sequence = ULevelSequenceEditorBlueprintLibrary::GetCurrentLevelSequence();
+        if (Sequence)
+        {
+            TSet<FGuid> SelectedRootBindings;
+            if (bOnlySequencerSelected)
+            {
+                for (const FMovieSceneBindingProxy& SelectedBinding : ULevelSequenceEditorBlueprintLibrary::GetSelectedBindings())
+                {
+                    SelectedRootBindings.Add(SelectedBinding.BindingID);
+                }
+            }
+            CollectSequence(Sequence, Sequence->GetName(), SelectedRootBindings, true);
+        }
+
+        RebuildTree();
+    }
+
+    void CollectSequence(ULevelSequence* Sequence, const FString& SequencePath, const TSet<FGuid>& SelectedRootBindings, const bool bIsRootSequence)
+    {
         if (!Sequence || !Sequence->GetMovieScene())
         {
             return;
@@ -100,57 +201,190 @@ private:
         UMovieScene* MovieScene = Sequence->GetMovieScene();
         for (const FMovieScenePossessable& Possessable : MovieScene->GetPossessables())
         {
-            const FGuid BindingGuid = Possessable.GetGuid();
-            const TArray<UObject*> BoundObjects = ULevelSequenceEditorBlueprintLibrary::GetBoundObjects(FMovieSceneBindingProxy(BindingGuid, Sequence));
-            for (UObject* BoundObject : BoundObjects)
+            if (bOnlySequencerSelected && bIsRootSequence && !SelectedRootBindings.Contains(Possessable.GetGuid()))
             {
-                AActor* Actor = Cast<AActor>(BoundObject);
-                if (!Actor)
-                {
-                    continue;
-                }
-
-                TSharedPtr<FBindingRow> Row = MakeShared<FBindingRow>();
-                Row->Binding = FMovieSceneBindingProxy(BindingGuid, Sequence);
-                Row->DisplayName = Possessable.GetName();
-                Row->ActorClassName = Actor->GetClass()->GetName();
-                Rows.Add(Row);
-                break;
+                continue;
             }
+
+            UClass* PossessedClass = Possessable.GetPossessedObjectClass();
+            if (!PossessedClass || !PossessedClass->IsChildOf(AActor::StaticClass()))
+            {
+                continue;
+            }
+
+            TSharedPtr<FBindingEntry> Entry = MakeShared<FBindingEntry>();
+            Entry->Binding = FMovieSceneBindingProxy(Possessable.GetGuid(), Sequence);
+            Entry->Sequence = Sequence;
+            Entry->BindingName = Possessable.GetName();
+            Entry->ActorClassName = PossessedClass->GetName();
+            Entry->SequencePath = SequencePath;
+            Entry->Status = EBindingStatus::Possessable;
+            AllEntries.Add(Entry);
         }
 
-        Rows.Sort([](const TSharedPtr<FBindingRow>& Left, const TSharedPtr<FBindingRow>& Right)
+        for (int32 Index = 0; Index < MovieScene->GetSpawnableCount(); ++Index)
         {
-            const int32 ClassCompare = Left->ActorClassName.Compare(Right->ActorClassName);
-            return ClassCompare == 0 ? Left->DisplayName < Right->DisplayName : ClassCompare < 0;
-        });
+            const FMovieSceneSpawnable& Spawnable = MovieScene->GetSpawnable(Index);
+            UObject* ObjectTemplate = Spawnable.GetObjectTemplate();
+            if (!ObjectTemplate || !ObjectTemplate->GetClass()->IsChildOf(AActor::StaticClass()))
+            {
+                continue;
+            }
 
-        if (ListView.IsValid())
+            TSharedPtr<FBindingEntry> Entry = MakeShared<FBindingEntry>();
+            Entry->Binding = FMovieSceneBindingProxy(Spawnable.GetGuid(), Sequence);
+            Entry->Sequence = Sequence;
+            Entry->BindingName = Spawnable.GetName();
+            Entry->ActorClassName = ObjectTemplate->GetClass()->GetName();
+            Entry->SequencePath = SequencePath;
+            Entry->Status = EBindingStatus::Spawnable;
+            Entry->bSelected = false;
+            AllEntries.Add(Entry);
+        }
+
+        if (!bIncludeSubSequences)
         {
-            ListView->RequestListRefresh();
+            return;
+        }
+
+        for (UMovieSceneTrack* Track : MovieScene->GetTracks())
+        {
+            UMovieSceneSubTrack* SubTrack = Cast<UMovieSceneSubTrack>(Track);
+            if (!SubTrack)
+            {
+                continue;
+            }
+
+            for (UMovieSceneSection* Section : SubTrack->GetAllSections())
+            {
+                UMovieSceneSubSection* SubSection = Cast<UMovieSceneSubSection>(Section);
+                ULevelSequence* SubSequence = SubSection ? Cast<ULevelSequence>(SubSection->GetSequence()) : nullptr;
+                if (SubSequence)
+                {
+                    CollectSequence(SubSequence, FString::Printf(TEXT("%s / %s"), *SequencePath, *SubSequence->GetName()), SelectedRootBindings, false);
+                }
+            }
         }
     }
 
-    TSharedRef<ITableRow> GenerateRow(TSharedPtr<FBindingRow> Row, const TSharedRef<STableViewBase>& OwnerTable)
+    void RebuildTree()
     {
-        return SNew(STableRow<TSharedPtr<FBindingRow>>, OwnerTable)
+        RootNodes.Reset();
+        TMap<FString, TSharedPtr<FTreeNode>> GroupNodes;
+
+        for (const TSharedPtr<FBindingEntry>& Entry : AllEntries)
+        {
+            if (!MatchesSearch(Entry))
+            {
+                continue;
+            }
+
+            TSharedPtr<FTreeNode>& GroupNode = GroupNodes.FindOrAdd(Entry->ActorClassName);
+            if (!GroupNode.IsValid())
+            {
+                GroupNode = FTreeNode::MakeGroup(Entry->ActorClassName);
+                RootNodes.Add(GroupNode);
+            }
+            GroupNode->Children.Add(FTreeNode::MakeEntry(Entry));
+        }
+
+        RootNodes.Sort([](const TSharedPtr<FTreeNode>& Left, const TSharedPtr<FTreeNode>& Right)
+        {
+            return Left->GroupName < Right->GroupName;
+        });
+
+        for (const TSharedPtr<FTreeNode>& Group : RootNodes)
+        {
+            Group->Children.Sort([](const TSharedPtr<FTreeNode>& Left, const TSharedPtr<FTreeNode>& Right)
+            {
+                return Left->Entry->BindingName < Right->Entry->BindingName;
+            });
+        }
+
+        if (TreeView.IsValid())
+        {
+            TreeView->RequestTreeRefresh();
+            for (const TSharedPtr<FTreeNode>& Group : RootNodes)
+            {
+                TreeView->SetItemExpansion(Group, true);
+            }
+        }
+    }
+
+    bool MatchesSearch(const TSharedPtr<FBindingEntry>& Entry) const
+    {
+        if (SearchText.IsEmpty())
+        {
+            return true;
+        }
+
+        const FString Search = SearchText.ToString();
+        return Entry->BindingName.Contains(Search, ESearchCase::IgnoreCase) || Entry->ActorClassName.Contains(Search, ESearchCase::IgnoreCase) || Entry->SequencePath.Contains(Search, ESearchCase::IgnoreCase);
+    }
+
+    TSharedRef<ITableRow> GenerateTreeRow(TSharedPtr<FTreeNode> Node, const TSharedRef<STableViewBase>& OwnerTable)
+    {
+        if (Node->bIsGroup)
+        {
+            return SNew(STableRow<TSharedPtr<FTreeNode>>, OwnerTable)
+            [
+                SNew(SHorizontalBox)
+                + SHorizontalBox::Slot().FillWidth(1.0f).VAlign(VAlign_Center).Padding(4.0f)
+                [
+                    SNew(STextBlock)
+                    .Text(FText::Format(LOCTEXT("GroupLabel", "{0} ({1})"), FText::FromString(Node->GroupName), Node->Children.Num()))
+                    .ColorAndOpacity(FSlateColor(FLinearColor(0.45f, 0.7f, 1.0f)))
+                ]
+                + SHorizontalBox::Slot().AutoWidth().Padding(4.0f, 0.0f)
+                [
+                    SNew(SButton)
+                    .Text(LOCTEXT("GroupSelectAll", "All"))
+                    .OnClicked_Lambda([this, Node]() { SetGroupSelected(Node, true); return FReply::Handled(); })
+                ]
+                + SHorizontalBox::Slot().AutoWidth().Padding(4.0f, 0.0f)
+                [
+                    SNew(SButton)
+                    .Text(LOCTEXT("GroupSelectNone", "None"))
+                    .OnClicked_Lambda([this, Node]() { SetGroupSelected(Node, false); return FReply::Handled(); })
+                ]
+            ];
+        }
+
+        const TSharedPtr<FBindingEntry> Entry = Node->Entry;
+        return SNew(STableRow<TSharedPtr<FTreeNode>>, OwnerTable)
         [
             SNew(SHorizontalBox)
             + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(4.0f)
             [
                 SNew(SCheckBox)
-                .IsChecked_Lambda([Row]() { return Row->bSelected ? ECheckBoxState::Checked : ECheckBoxState::Unchecked; })
-                .OnCheckStateChanged_Lambda([Row](ECheckBoxState NewState) { Row->bSelected = NewState == ECheckBoxState::Checked; })
+                .IsEnabled(Entry->Status == EBindingStatus::Possessable)
+                .IsChecked_Lambda([Entry]() { return Entry->bSelected ? ECheckBoxState::Checked : ECheckBoxState::Unchecked; })
+                .OnCheckStateChanged_Lambda([Entry](ECheckBoxState NewState) { Entry->bSelected = NewState == ECheckBoxState::Checked; })
             ]
-            + SHorizontalBox::Slot().FillWidth(1.0f).VAlign(VAlign_Center).Padding(4.0f)
+            + SHorizontalBox::Slot().FillWidth(0.28f).VAlign(VAlign_Center).Padding(4.0f)
             [
-                SNew(STextBlock).Text(FText::FromString(Row->DisplayName))
+                SNew(STextBlock).Text(FText::FromString(Entry->BindingName))
             ]
-            + SHorizontalBox::Slot().FillWidth(1.0f).VAlign(VAlign_Center).Padding(4.0f)
+            + SHorizontalBox::Slot().FillWidth(0.22f).VAlign(VAlign_Center).Padding(4.0f)
             [
-                SNew(STextBlock).Text(FText::FromString(Row->ActorClassName))
+                SNew(STextBlock)
+                .Text(FText::FromString(GetStatusText(Entry->Status)))
+                .ColorAndOpacity(GetStatusColor(Entry->Status))
+            ]
+            + SHorizontalBox::Slot().FillWidth(0.25f).VAlign(VAlign_Center).Padding(4.0f)
+            [
+                SNew(STextBlock).Text(FText::FromString(Entry->ActorClassName))
+            ]
+            + SHorizontalBox::Slot().FillWidth(0.25f).VAlign(VAlign_Center).Padding(4.0f)
+            [
+                SNew(STextBlock).Text(FText::FromString(Entry->SequencePath))
             ]
         ];
+    }
+
+    void GetChildren(TSharedPtr<FTreeNode> Node, TArray<TSharedPtr<FTreeNode>>& OutChildren) const
+    {
+        OutChildren = Node->Children;
     }
 
     FText GetHeaderText() const
@@ -160,12 +394,38 @@ private:
         {
             return LOCTEXT("NoSequence", "No open Level Sequence found. Open a sequence in Sequencer, then click Refresh.");
         }
-        return FText::Format(LOCTEXT("Header", "Current Sequence: {0} — possessable actor bindings grouped by Actor class"), FText::FromString(Sequence->GetName()));
+
+        const int32 PossessableCount = AllEntries.FilterByPredicate([](const TSharedPtr<FBindingEntry>& Entry)
+        {
+            return Entry->Status == EBindingStatus::Possessable;
+        }).Num();
+        const int32 SpawnableCount = AllEntries.Num() - PossessableCount;
+
+        return FText::Format(
+            LOCTEXT("Header", "Current Sequence: {0} — {1} possessable, {2} spawnable actor bindings shown by Actor Class"),
+            FText::FromString(Sequence->GetName()),
+            PossessableCount,
+            SpawnableCount);
     }
 
-    bool HasSelectedRows() const
+    static FString GetStatusText(const EBindingStatus Status)
     {
-        return Rows.ContainsByPredicate([](const TSharedPtr<FBindingRow>& Row) { return Row->bSelected; });
+        return Status == EBindingStatus::Possessable ? TEXT("Possessable") : TEXT("Spawnable");
+    }
+
+    static FSlateColor GetStatusColor(const EBindingStatus Status)
+    {
+        return Status == EBindingStatus::Possessable
+            ? FSlateColor(FLinearColor(1.0f, 0.72f, 0.18f))
+            : FSlateColor(FLinearColor(0.25f, 0.9f, 0.35f));
+    }
+
+    bool HasConvertibleSelection() const
+    {
+        return AllEntries.ContainsByPredicate([](const TSharedPtr<FBindingEntry>& Entry)
+        {
+            return Entry->bSelected && Entry->Status == EBindingStatus::Possessable;
+        });
     }
 
     FReply OnRefreshClicked()
@@ -174,21 +434,117 @@ private:
         return FReply::Handled();
     }
 
-    FReply OnConvertClicked()
+    void OnSearchTextChanged(const FText& InSearchText)
     {
-        for (const TSharedPtr<FBindingRow>& Row : Rows)
+        SearchText = InSearchText;
+        RebuildTree();
+    }
+
+    ECheckBoxState GetOnlySequencerSelectedState() const
+    {
+        return bOnlySequencerSelected ? ECheckBoxState::Checked : ECheckBoxState::Unchecked;
+    }
+
+    void OnOnlySequencerSelectedChanged(ECheckBoxState NewState)
+    {
+        bOnlySequencerSelected = NewState == ECheckBoxState::Checked;
+        RefreshRows();
+    }
+
+    ECheckBoxState GetIncludeSubSequencesState() const
+    {
+        return bIncludeSubSequences ? ECheckBoxState::Checked : ECheckBoxState::Unchecked;
+    }
+
+    void OnIncludeSubSequencesChanged(ECheckBoxState NewState)
+    {
+        bIncludeSubSequences = NewState == ECheckBoxState::Checked;
+        RefreshRows();
+    }
+
+    void SetGroupSelected(const TSharedPtr<FTreeNode>& GroupNode, const bool bInSelected)
+    {
+        for (const TSharedPtr<FTreeNode>& Child : GroupNode->Children)
         {
-            if (Row->bSelected)
+            if (Child->Entry->Status == EBindingStatus::Possessable)
             {
-                ULevelSequenceEditorBlueprintLibrary::ConvertToSpawnable(Row->Binding);
+                Child->Entry->bSelected = bInSelected;
             }
         }
+        RefreshTreeOnly();
+    }
+
+    void SetVisibleRowsSelected(const bool bInSelected)
+    {
+        for (const TSharedPtr<FTreeNode>& Group : RootNodes)
+        {
+            SetGroupSelected(Group, bInSelected);
+        }
+        RefreshTreeOnly();
+    }
+
+    void RefreshTreeOnly()
+    {
+        if (TreeView.IsValid())
+        {
+            TreeView->RequestTreeRefresh();
+        }
+    }
+
+    FReply OnConvertClicked()
+    {
+        TArray<TSharedPtr<FBindingEntry>> EntriesToConvert;
+        for (const TSharedPtr<FBindingEntry>& Entry : AllEntries)
+        {
+            if (Entry->bSelected && Entry->Status == EBindingStatus::Possessable && MatchesSearch(Entry))
+            {
+                EntriesToConvert.Add(Entry);
+            }
+        }
+
+        if (EntriesToConvert.IsEmpty())
+        {
+            return FReply::Handled();
+        }
+
+        const EAppReturnType::Type Confirmation = FMessageDialog::Open(
+            EAppMsgType::YesNo,
+            FText::Format(
+                LOCTEXT("ConfirmConvert", "Convert {0} selected possessable actor binding(s) to spawnables?\n\nThis modifies the Level Sequence asset(s)."),
+                EntriesToConvert.Num()));
+
+        if (Confirmation != EAppReturnType::Yes)
+        {
+            return FReply::Handled();
+        }
+
+        int32 ConvertedCount = 0;
+        const FScopedTransaction Transaction(LOCTEXT("ConvertBindingsToSpawnables", "Convert Sequence Bindings To Spawnables"));
+        for (const TSharedPtr<FBindingEntry>& Entry : EntriesToConvert)
+        {
+            if (Entry->Sequence.IsValid())
+            {
+                Entry->Sequence->Modify();
+                ULevelSequenceEditorBlueprintLibrary::ConvertToSpawnable(Entry->Binding);
+                ++ConvertedCount;
+            }
+        }
+
         RefreshRows();
+
+        FMessageDialog::Open(
+            EAppMsgType::Ok,
+            FText::Format(LOCTEXT("ConvertComplete", "Converted {0} actor binding(s) to spawnables."), ConvertedCount));
+
         return FReply::Handled();
     }
 
-    TArray<TSharedPtr<FBindingRow>> Rows;
-    TSharedPtr<SListView<TSharedPtr<FBindingRow>>> ListView;
+    TArray<TSharedPtr<FBindingEntry>> AllEntries;
+    TArray<TSharedPtr<FTreeNode>> RootNodes;
+    TSharedPtr<STreeView<TSharedPtr<FTreeNode>>> TreeView;
+    FText SearchText;
+    bool bOnlySequencerSelected = false;
+    bool bIncludeSubSequences = false;
 };
 }
 
@@ -220,7 +576,7 @@ void FSequenceSpawnableToolsModule::OpenConverterWindow()
 {
     TSharedRef<SWindow> Window = SNew(SWindow)
         .Title(LOCTEXT("WindowTitle", "Sequence Spawnable Converter"))
-        .ClientSize(FVector2D(720.0f, 480.0f))
+        .ClientSize(FVector2D(980.0f, 640.0f))
         .SupportsMaximize(false)
         .SupportsMinimize(false)
         [
